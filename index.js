@@ -173,13 +173,11 @@ function managementTools({ connections, allows }) {
  */
 export async function apply(ctx, config) {
   const normalized = normalizeConfig(config)
-  const credentials = ctx.get('credentials')
   const log = createLogger(ctx)
 
   const connections = normalized.servers.map(entry => new ServerConnection({
     ctx,
     entry,
-    credentials,
     scope: SCOPE,
     logger: log,
   }))

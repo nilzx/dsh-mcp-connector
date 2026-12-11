@@ -17,19 +17,43 @@ import { startLoopbackServer } from './loopback.js'
 import { ConnectorOAuthProvider, clientMetadataFor } from './provider.js'
 import { OAuthRecordStore, recordIdForServer } from './store.js'
 
+/** Bind error codes indicating a specific loopback port is unavailable. */
+const FALLBACK_PORT_ERRORS = new Set(['EADDRINUSE', 'EACCES', 'EPERM'])
+
+/**
+ * Validate and build the platform command used to open a URL in the default browser.
+ * @param url - the authorization URL.
+ * @param platform - Node `process.platform` value.
+ * @returns `[command, args]`.
+ */
+export function browserCommand(url, platform = process.platform) {
+  let parsed
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new Error('authorization URL is not a valid URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`refusing to open non-http(s) authorization URL (${parsed.protocol})`)
+  }
+  const href = parsed.href
+  if (platform === 'darwin') return ['open', [href]]
+  // Avoid cmd.exe on Windows: `cmd /c start` splits unquoted `&` query
+  // separators and truncates OAuth authorization URLs after the first param.
+  if (platform === 'win32') return ['rundll32', ['url.dll,FileProtocolHandler', href]]
+  return ['xdg-open', [href]]
+}
+
 /**
  * Open a URL in the platform's default browser.
  * @param url - the authorization URL.
  * @param logger - diagnostic sink.
+ * @param options - optional `{ platform, spawnFn }` overrides.
  */
-export function openInBrowser(url, logger) {
-  const [command, args] = process.platform === 'darwin'
-    ? ['open', [url]]
-    : process.platform === 'win32'
-      ? ['cmd', ['/c', 'start', '', url]]
-      : ['xdg-open', [url]]
+export function openInBrowser(url, logger, { platform = process.platform, spawnFn = spawn } = {}) {
   try {
-    const child = spawn(command, args, { stdio: 'ignore', detached: true })
+    const [command, args] = browserCommand(url, platform)
+    const child = spawnFn(command, args, { stdio: 'ignore', detached: true, windowsHide: true })
     child.on('error', error => logger.warn(`could not open a browser automatically: ${error.message}`))
     child.unref()
   } catch (error) {
@@ -42,12 +66,13 @@ export function openInBrowser(url, logger) {
  */
 export class OAuthFlow {
   /**
-   * @param options - `{ entry, credentials, scope, logger, fetchFn }`.
+   * @param options - `{ entry, credentials, scope, logger, fetchFn, openBrowser }`.
    */
-  constructor({ entry, credentials, scope, logger, fetchFn = globalThis.fetch }) {
+  constructor({ entry, credentials, scope, logger, fetchFn = globalThis.fetch, openBrowser = openInBrowser }) {
     this.entry = entry
     this.logger = logger
     this.fetchFn = fetchFn
+    this.openBrowser = openBrowser
     this.store = new OAuthRecordStore({
       credentials,
       scope,
@@ -58,6 +83,7 @@ export class OAuthFlow {
     this.provider = undefined
     this.readyPromise = undefined
     this.authorizationUrl = undefined
+    this.disposed = false
     /** Notified after a callback redeems the code; the connection reconnects. */
     this.onAuthorized = undefined
     /** Notified after a callback fails, so the connection drops the stale URL. */
@@ -70,7 +96,13 @@ export class OAuthFlow {
    */
   async ready() {
     if (this.provider !== undefined) return this.provider
-    this.readyPromise ??= this.#createProvider()
+    if (this.readyPromise === undefined) {
+      const pending = this.#createProvider().catch((error) => {
+        if (this.readyPromise === pending) this.readyPromise = undefined
+        throw error
+      })
+      this.readyPromise = pending
+    }
     return this.readyPromise
   }
 
@@ -82,46 +114,66 @@ export class OAuthFlow {
     const stored = await this.store.read()
     const preferred = this.entry.auth.callbackPort || stored?.callbackPort || 0
     let loopback
-    let redirectChanged = false
+    let fallbackUsed = false
     try {
       loopback = await startLoopbackServer({
         port: preferred,
         onCallback: params => this.#handleCallback(params),
       })
     } catch (error) {
-      if (error?.code !== 'EADDRINUSE' || preferred === 0) throw error
-      this.logger.warn(`loopback port ${preferred} is busy; using an ephemeral port for this authorization`)
+      if (preferred === 0 || !FALLBACK_PORT_ERRORS.has(error?.code)) throw error
+      const staticHint = this.entry.auth.clientId === undefined
+        ? ''
+        : ' (if your configured OAuth client requires a fixed redirect URI, set auth.callbackPort to an available registered port)'
+      this.logger.warn(
+        `loopback port ${preferred} is unavailable (${error.code}); using an ephemeral port for this authorization${staticHint}`,
+      )
       loopback = await startLoopbackServer({ port: 0, onCallback: params => this.#handleCallback(params) })
-      redirectChanged = true
+      fallbackUsed = true
     }
-    this.loopback = loopback
-    if (redirectChanged || stored?.callbackPort !== loopback.port) {
-      await this.store.update(current => ({
-        ...current,
-        callbackPort: loopback.port,
-        // A changed redirect URI invalidates the dynamic registration.
-        ...(redirectChanged ? { clientInformation: undefined } : {}),
-      }))
-    }
-    const authConfig = this.entry.auth
-    this.provider = new ConnectorOAuthProvider({
-      store: this.store,
-      redirectUrl: loopback.url,
-      clientId: authConfig.clientId,
-      clientSecret: authConfig.clientSecret,
-      clientMetadata: clientMetadataFor({
+    try {
+      const portChanged = stored?.callbackPort !== undefined && stored.callbackPort !== loopback.port
+      const registeredUris = Array.isArray(stored?.clientInformation?.redirect_uris)
+        ? stored.clientInformation.redirect_uris
+        : undefined
+      const uriMismatch = registeredUris !== undefined && !registeredUris.includes(loopback.url)
+      const redirectChanged = fallbackUsed || portChanged || uriMismatch
+      if (redirectChanged || stored?.callbackPort !== loopback.port) {
+        await this.store.update(current => ({
+          ...current,
+          callbackPort: loopback.port,
+          // A changed redirect URI invalidates the dynamic registration.
+          ...(redirectChanged ? { clientInformation: undefined } : {}),
+        }))
+      }
+      const authConfig = this.entry.auth
+      const provider = new ConnectorOAuthProvider({
+        store: this.store,
         redirectUrl: loopback.url,
-        clientName: authConfig.clientName,
-        scopes: authConfig.scopes,
-        hasSecret: authConfig.clientSecret !== undefined,
-      }),
-      onAuthorization: (url) => {
-        this.authorizationUrl = url.toString()
-        this.logger.warn(`authorization required; open this URL to sign in: ${this.authorizationUrl}`)
-        if (this.entry.openBrowser) openInBrowser(this.authorizationUrl, this.logger)
-      },
-    })
-    return this.provider
+        clientId: authConfig.clientId,
+        clientSecret: authConfig.clientSecret,
+        clientMetadata: clientMetadataFor({
+          redirectUrl: loopback.url,
+          clientName: authConfig.clientName,
+          scopes: authConfig.scopes,
+          hasSecret: authConfig.clientSecret !== undefined,
+        }),
+        onAuthorization: (url) => {
+          this.authorizationUrl = url.toString()
+          this.logger.warn(`authorization required; open this URL to sign in: ${this.authorizationUrl}`)
+          if (this.entry.openBrowser) this.openBrowser(this.authorizationUrl, this.logger)
+        },
+      })
+      if (this.disposed) {
+        throw new Error('OAuth flow was disposed during initialization')
+      }
+      this.loopback = loopback
+      this.provider = provider
+      return this.provider
+    } catch (error) {
+      await loopback.close().catch(() => {})
+      throw error
+    }
   }
 
   /**
@@ -225,10 +277,10 @@ export class OAuthFlow {
 
   /** Release the loopback listener. */
   async dispose() {
+    this.disposed = true
     const loopback = this.loopback
     this.loopback = undefined
     this.provider = undefined
-    this.readyPromise = undefined
     this.readyPromise = undefined
     if (loopback !== undefined) await loopback.close()
   }

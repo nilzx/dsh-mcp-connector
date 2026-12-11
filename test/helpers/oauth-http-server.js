@@ -68,6 +68,7 @@ export async function startOAuthMcpServer({ requireToken = true, challengeOnly =
     codes: new Map(),
     accessTokens: new Set(),
     refreshTokens: new Map(),
+    refreshClients: new Map(),
     registrations: 0,
     tokenRequests: 0,
     tokenGrants: [],
@@ -207,6 +208,7 @@ export async function startOAuthMcpServer({ requireToken = true, challengeOnly =
           const refreshToken = `rt-${randomBytes(12).toString('hex')}`
           state.accessTokens.add(accessToken)
           state.refreshTokens.set(refreshToken, accessToken)
+          state.refreshClients.set(refreshToken, record.clientId)
           json(res, 200, {
             access_token: accessToken,
             token_type: 'Bearer',
@@ -220,6 +222,12 @@ export async function startOAuthMcpServer({ requireToken = true, challengeOnly =
           const refreshToken = body.get('refresh_token') ?? ''
           if (!state.refreshTokens.has(refreshToken)) {
             oauthError(res, 'invalid_grant', 'unknown refresh token')
+            return
+          }
+          const boundClient = state.refreshClients.get(refreshToken)
+          const presentedClient = body.get('client_id')
+          if (boundClient !== undefined && presentedClient !== null && presentedClient !== boundClient) {
+            oauthError(res, 'invalid_grant', 'refresh token belongs to a different client')
             return
           }
           const accessToken = `at-${randomBytes(12).toString('hex')}`
