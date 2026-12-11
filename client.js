@@ -1079,6 +1079,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [notice, setNotice] = useState(null)
       const appliedConfigRef = useRef(undefined)
+      // Mutation handlers update this before a change/click bubbles to commit.
       const dirtyRef = useRef(false)
       const draftRef = useRef(null)
       const savingRef = useRef(false)
@@ -1156,6 +1157,7 @@ window.__ModuleLoader__.load({
         }
         draftRef.current = nextDraft
         setDraft(nextDraft)
+        dirtyRef.current = true
         setDirty(true)
         setNotice(null)
       }, [])
@@ -1179,6 +1181,7 @@ window.__ModuleLoader__.load({
         const nextDraft = { ...current, ...patch }
         draftRef.current = nextDraft
         setDraft(nextDraft)
+        dirtyRef.current = true
         setDirty(true)
         setNotice(null)
       }, [])
@@ -1189,6 +1192,7 @@ window.__ModuleLoader__.load({
         const nextDraft = { ...current, servers: current.servers.filter(candidate => candidate.key !== key) }
         draftRef.current = nextDraft
         setDraft(nextDraft)
+        dirtyRef.current = true
         setDirty(true)
         setNotice(null)
       }, [])
@@ -1202,6 +1206,7 @@ window.__ModuleLoader__.load({
         }
         draftRef.current = nextDraft
         setDraft(nextDraft)
+        dirtyRef.current = true
         setDirty(true)
         setNotice(null)
       }, [])

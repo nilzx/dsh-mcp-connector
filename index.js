@@ -330,7 +330,9 @@ export async function apply(ctx, config) {
   }
 
   // Host half of the browser configuration panel (Settings → MCP connector).
-  registerApi(ctx, { rawConfig: config ?? {}, connections, find, logger: log, recovery })
+  ctx.inject(['webServer'], (inner) => {
+    registerApi(inner, { rawConfig: config ?? {}, connections, find, logger: log, recovery })
+  })
 
   if (connections.length === 0) {
     log.info('no MCP servers configured; add them under "servers" in this plugin\'s config')
