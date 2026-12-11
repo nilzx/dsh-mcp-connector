@@ -127,13 +127,14 @@ export class ServerConnection {
    * @returns the expanded entry.
    */
   async #prepare() {
+    this.credentials ??= this.ctx?.get?.('credentials')
     // Re-expand on every attempt so a rotated credential applies without a
     // configuration edit; the OAuth flow itself keeps its first registration.
     const expanded = await expandServerTemplates(this.entry, { credentials: this.credentials })
     this.redact = expanded.redact
     if (this.entry.auth.type === 'oauth' && this.flow === undefined) {
-      if (this.credentials === undefined) {
-        throw new Error(`server "${this.entry.name}" uses OAuth, but this profile does not mount the credentials service`)
+      if (this.credentials === undefined || this.credentials === null) {
+        throw new Error(`server "${this.entry.name}" uses OAuth, but the credentials service is currently unavailable`)
       }
       this.flow = new OAuthFlow({
         entry: expanded.entry,
@@ -493,8 +494,11 @@ export class ServerConnection {
    * @returns the status snapshot.
    */
   async logout() {
-    if (this.flow === undefined) {
+    if (this.entry.auth.type !== 'oauth') {
       throw new Error(`server "${this.entry.name}" does not use OAuth`)
+    }
+    if (this.flow === undefined) {
+      await this.#prepare()
     }
     await this.flow.logout()
     await this.#disconnect()

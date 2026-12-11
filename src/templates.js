@@ -45,9 +45,9 @@ async function resolveCredentials(values, credentials) {
     }
   }
   if (refs.size === 0) return new Map()
-  if (credentials === undefined) {
+  if (credentials === undefined || credentials === null) {
     throw new Error(
-      `\${credential:${[...refs][0]}} needs the credentials service, which this profile does not mount`,
+      `\${credential:${[...refs][0]}} requires the credentials service, which is currently unavailable`,
     )
   }
   const entries = await Promise.all([...refs].map(async (ref) => {
